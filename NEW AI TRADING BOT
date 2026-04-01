@@ -1,0 +1,575 @@
+from __future__ import annotations
+
+import json
+from typing import List
+
+from openai import OpenAI
+
+from .config import Settings
+from .models import Candidate, TradeIdea
+
+
+class AIDecisionEngine:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.client = OpenAI(api_key=settings.openai_api_key)
+
+    def evaluate(self, candidates: List[Candidate]) -> list[TradeIdea]:
+        if not candidates:
+            return []
+
+        schema = {
+            "type": "object",
+            "properties": {
+                "ideas": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "symbol": {"type": "string"},
+                            "asset_class": {"type": "string", "enum": ["equity", "option", "none"]},
+                            "action": {"type": "string", "enum": ["buy", "skip"]},
+                            "direction": {"type": "string", "enum": ["bullish", "bearish", "neutral"]},
+                            "confidence": {"type": "number"},
+                            "reason": {"type": "string"},
+                            "entry_style": {"type": "string", "enum": ["market", "limit"]},
+                            "option_preference": {"type": "string", "enum": ["call", "put", "none"]},
+                        },
+                        "required": [
+                            "symbol",
+                            "asset_class",
+                            "action",
+                            "direction",
+                            "confidence",
+                            "reason",
+                            "entry_style",
+                            "option_preference",
+                        ],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["ideas"],
+            "additionalProperties": False,
+        }
+
+        prompt = (
+            "You are a cautious intraday trading assistant. Only approve a trade when momentum, volume, "
+            "and trend alignment are strong enough for a same-day position. Favor liquid names. "
+            "Use options only when the setup is strong and directional. Return at most 3 ideas."
+        )
+
+        response = self.client.responses.create(
+            model=self.settings.openai_model,
+            instructions=prompt,
+            input=(
+                "Evaluate these candidates for an intraday bot with these limits: "
+                f"budget ${self.settings.per_trade_budget}, max {self.settings.max_trades_per_day} trades/day, "
+                f"minimum technical score {self.settings.min_technical_score}, moderate risk. "
+                "Candidates JSON:\n" + json.dumps([c.model_dump() for c in candidates[:8]], indent=2)
+            ),
+            text={
+                "format": {
+                    "type": "json_schema",
+                    "name": "trade_ideas",
+                    "schema": schema,
+                    "strict": True,
+                }
+            },
+        )
+        content = response.output_text
+        parsed = json.loads(content)
+      from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import httpx
+import pandas as pd
+from alpaca.data.historical.stock import StockHistoricalDataClient
+from alpaca.data.requests import StockBarsRequest
+from alpaca.data.timeframe import TimeFrame
+from alpaca.trading.client import TradingClient
+from alpaca.trading.requests import MarketOrderRequest, GetOrdersRequest
+from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus
+
+from .config import Settings
+from .models import Candidate
+
+
+@dataclass
+class OptionContractChoice:
+    option_symbol: str
+    expiration: str
+    strike: float
+    option_type: str
+    mid_price: float
+
+
+class AlpacaService:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.data_client = StockHistoricalDataClient(settings.alpaca_api_key, settings.alpaca_api_secret)
+        self.trading_client = TradingClient(
+            settings.alpaca_api_key,
+            settings.alpaca_api_secret,
+            paper=settings.paper_trading,
+        )
+
+    def get_candidates(self) -> list[Candidate]:
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(days=5)
+        req = StockBarsRequest(
+            symbol_or_symbols=self.settings.watchlist,
+            timeframe=TimeFrame.Minute,
+            start=start,
+            end=end,
+            feed="iex" if self.settings.paper_trading else None,
+        )
+        bars = self.data_client.get_stock_bars(req).df
+        candidates: list[Candidate] = []
+        if bars.empty:
+            return candidates
+
+        for symbol in self.settings.watchlist:
+            try:
+                df = bars.xs(symbol, level=0).copy()
+                df = df.tail(390 * 3)  # recent 3 sessions, approximate
+                if len(df) < 50:
+                    continue
+                close = df["close"]
+                volume = df["volume"]
+                latest = float(close.iloc[-1])
+                prev_close = float(close.iloc[-30]) if len(close) > 30 else float(close.iloc[0])
+                day_open = float(df["open"].iloc[-60]) if len(df) > 60 else float(df["open"].iloc[0])
+                day_change_pct = ((latest / prev_close) - 1) * 100
+                intraday_change_pct = ((latest / day_open) - 1) * 100
+                avg_vol = float(volume.tail(120).mean() or 0)
+                recent_vol = float(volume.tail(15).sum())
+                volume_ratio = recent_vol / max(avg_vol * 15, 1)
+                rsi = self._rsi(close, period=14)
+                trend_score = self._trend(close)
+                technical_score = self._technical_score(day_change_pct, intraday_change_pct, volume_ratio, rsi, trend_score)
+                candidates.append(
+                    Candidate(
+                        symbol=symbol,
+                        last_price=round(latest, 2),
+                        day_change_pct=round(day_change_pct, 2),
+                        intraday_change_pct=round(intraday_change_pct, 2),
+                        volume_ratio=round(volume_ratio, 2),
+                        rsi_14=round(rsi, 2),
+                        trend_score=round(trend_score, 2),
+                        technical_score=technical_score,
+                    )
+                )
+            except Exception:
+                continue
+
+        return sorted(candidates, key=lambda c: c.technical_score, reverse=True)
+
+    def submit_equity_market_buy(self, symbol: str, budget: float) -> dict[str, Any]:
+        latest = self.get_candidates()
+        price_lookup = {c.symbol: c.last_price for c in latest}
+        price = price_lookup.get(symbol)
+        if not price:
+            raise ValueError(f"No recent price for {symbol}")
+        qty = max(1, math.floor(budget / price))
+        order = MarketOrderRequest(symbol=symbol, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.DAY)
+        response = self.trading_client.submit_order(order)
+        return {
+            "broker": "alpaca",
+            "symbol": symbol,
+            "asset_class": "equity",
+            "qty": qty,
+            "price_estimate": price,
+            "status": getattr(response, "status", "submitted"),
+            "id": getattr(response, "id", None),
+        }
+
+    def orders_today_count(self) -> int:
+        req = GetOrdersRequest(status=QueryOrderStatus.ALL, nested=False, limit=100)
+        return len(self.trading_client.get_orders(filter=req))
+
+    @staticmethod
+    def _rsi(series: pd.Series, period: int = 14) -> float:
+        delta = series.diff()
+        gain = delta.clip(lower=0).rolling(period).mean()
+        loss = (-delta.clip(upper=0)).rolling(period).mean()
+        rs = gain / loss.replace(0, pd.NA)
+        rsi = 100 - (100 / (1 + rs))
+        return float(rsi.dropna().iloc[-1]) if not rsi.dropna().empty else 50.0
+
+    @staticmethod
+    def _trend(series: pd.Series) -> float:
+        ema9 = series.ewm(span=9).mean().iloc[-1]
+        ema21 = series.ewm(span=21).mean().iloc[-1]
+        sma50 = series.rolling(50).mean().iloc[-1]
+        latest = series.iloc[-1]
+        score = 0
+        score += 35 if latest > ema9 else 0
+        score += 35 if ema9 > ema21 else 0
+        score += 30 if latest > sma50 else 0
+        return float(score)
+
+    @staticmethod
+    def _technical_score(day_change: float, intraday_change: float, volume_ratio: float, rsi: float, trend_score: float) -> int:
+        score = 50
+        score += min(max(day_change * 2, -10), 15)
+        score += min(max(intraday_change * 1.5, -8), 12)
+        score += min(max((volume_ratio - 1) * 18, -10), 18)
+        score += 7 if 52 <= rsi <= 72 else (-8 if rsi > 80 or rsi < 35 else 0)
+        score += (trend_score - 50) * 0.25
+        return int(max(0, min(100, round(score))))
+
+
+class TradierService:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.base_url = settings.tradier_base_url
+        self.headers = {
+            "Authorization": f"Bearer {settings.tradier_token}",
+            "Accept": "application/json",
+        }
+
+    def choose_option_contract(self, symbol: str, direction: str, budget: float) -> OptionContractChoice | None:
+        expiration = self._nearest_expiration(symbol)
+        if not expiration:
+            return None
+        chain = self._option_chain(symbol, expiration)
+        if not chain:
+            return None
+        desired = "call" if direction == "bullish" else "put"
+        filtered = [c for c in chain if c.get("option_type") == desired and c.get("bid") is not None and c.get("ask") is not None]
+        ranked: list[OptionContractChoice] = []
+        for c in filtered:
+            bid = float(c["bid"])
+            ask = float(c["ask"])
+            mid = round((bid + ask) / 2, 2)
+            if mid <= 0:
+                continue
+            est_cost = mid * 100
+            if est_cost > budget * 1.15:
+                continue
+            ranked.append(
+                OptionContractChoice(
+                    option_symbol=str(c["symbol"]),
+                    expiration=expiration,
+                    strike=float(c["strike"]),
+                    option_type=desired,
+                    mid_price=mid,
+                )
+            )
+        ranked.sort(key=lambda x: abs((x.mid_price * 100) - budget))
+        return ranked[0] if ranked else None
+
+    def submit_option_order(self, option_symbol: str, side: str, quantity: int = 1) -> dict[str, Any]:
+        payload = {
+            "class": "option",
+            "symbol": option_symbol,
+            "side": side,
+            "quantity": quantity,
+            "type": "market",
+            "duration": "day",
+            "tag": "ai-bot",
+        }
+        with httpx.Client(timeout=20) as client:
+            r = client.post(
+                f"{self.base_url}/accounts/{self.settings.tradier_account_id}/orders",
+                headers=self.headers,
+                data=payload,
+            )
+            r.raise_for_status()
+            data = r.json()
+        order = data.get("order", {})
+        return {
+            "broker": "tradier",
+            "symbol": option_symbol,
+            "asset_class": "option",
+            "qty": quantity,
+            "price_estimate": None,
+            "status": order.get("status", "submitted"),
+            "id": str(order.get("id", "")),
+        }
+
+    def orders_today_count(self) -> int:
+        with httpx.Client(timeout=20) as client:
+            r = client.get(
+                f"{self.base_url}/accounts/{self.settings.tradier_account_id}/orders",
+                headers=self.headers,
+            )
+            if r.status_code >= 400:
+                return 0
+            data = r.json().get("orders", {}).get("order")
+            if not data:
+                return 0
+            return len(data) if isinstance(data, list) else 1
+
+    def _nearest_expiration(self, symbol: str) -> str | None:
+        with httpx.Client(timeout=20) as client:
+            r = client.get(
+                f"{self.base_url}/markets/options/expirations",
+                headers=self.headers,
+                params={"symbol": symbol, "includeAllRoots": "true", "strikes": "false"},
+            )
+            r.raise_for_status()
+            expirations = r.json().get("expirations", {}).get("date", [])
+        if isinstance(expirations, str):
+            return expirations
+        today = datetime.now().date()
+        for exp in expirations:
+            try:
+                exp_date = datetime.fromisoformat(exp).date()
+            except Exception:
+                continue
+            if exp_date >= today:
+                return exp
+        return expirations[0] if expirations else None
+
+    def _option_chain(self, symbol: str, expiration: str) -> list[dict[str, Any]]:
+        with httpx.Client(timeout=30) as client:
+            r = client.get(
+                f"{self.base_url}/markets/options/chains",
+                headers=self.headers,
+                params={"symbol": symbol, "expiration": expiration, "greeks": "false"},
+            )
+            r.raise_for_status()
+            data = r.json().get("options", {}).get("option")
+        if not data:
+            return []
+        return data if isinstance(data, list) else [data]
+  return [TradeIdea(**idea) for idea in parsed.get("ideas", [])]
+from __future__ import annotations
+
+import os
+from functools import lru_cache
+from pydantic import BaseModel, Field
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+class Settings(BaseModel):
+    openai_api_key: str = Field(default_factory=lambda: os.getenv("OPENAI_API_KEY", ""))
+    openai_model: str = Field(default_factory=lambda: os.getenv("OPENAI_MODEL", "gpt-5.4-mini"))
+
+    alpaca_api_key: str = Field(default_factory=lambda: os.getenv("ALPACA_API_KEY", ""))
+    alpaca_api_secret: str = Field(default_factory=lambda: os.getenv("ALPACA_API_SECRET", ""))
+    tradier_token: str = Field(default_factory=lambda: os.getenv("TRADIER_TOKEN", ""))
+    tradier_account_id: str = Field(default_factory=lambda: os.getenv("TRADIER_ACCOUNT_ID", ""))
+
+    bot_admin_token: str = Field(default_factory=lambda: os.getenv("BOT_ADMIN_TOKEN", "change-me"))
+
+    paper_trading: bool = Field(default_factory=lambda: os.getenv("PAPER_TRADING", "true").lower() == "true")
+    auto_trading: bool = Field(default_factory=lambda: os.getenv("AUTO_TRADING", "false").lower() == "true")
+    enable_options: bool = Field(default_factory=lambda: os.getenv("ENABLE_OPTIONS", "true").lower() == "true")
+    enable_equities: bool = Field(default_factory=lambda: os.getenv("ENABLE_EQUITIES", "true").lower() == "true")
+
+    per_trade_budget: float = Field(default_factory=lambda: float(os.getenv("PER_TRADE_BUDGET", "200")))
+    max_trades_per_day: int = Field(default_factory=lambda: int(os.getenv("MAX_TRADES_PER_DAY", "3")))
+    stop_loss_pct: float = Field(default_factory=lambda: float(os.getenv("STOP_LOSS_PCT", "0.07")))
+    take_profit_pct: float = Field(default_factory=lambda: float(os.getenv("TAKE_PROFIT_PCT", "0.12")))
+    max_open_positions: int = Field(default_factory=lambda: int(os.getenv("MAX_OPEN_POSITIONS", "2")))
+    min_ai_confidence: float = Field(default_factory=lambda: float(os.getenv("MIN_AI_CONFIDENCE", "0.64")))
+    min_technical_score: int = Field(default_factory=lambda: int(os.getenv("MIN_TECHNICAL_SCORE", "55")))
+
+    host: str = Field(default_factory=lambda: os.getenv("HOST", "0.0.0.0"))
+    port: int = Field(default_factory=lambda: int(os.getenv("PORT", "8080")))
+    timezone: str = Field(default_factory=lambda: os.getenv("TIMEZONE", "America/New_York"))
+    watchlist_raw: str = Field(default_factory=lambda: os.getenv(
+        "WATCHLIST",
+        "SPY,QQQ,NVDA,AMD,AAPL,META,AMZN,MSFT,GOOGL,TSLA,PLTR,COIN,NFLX,SMCI,MSTR",
+    ))
+
+    @property
+    def watchlist(self) -> list[str]:
+        return [s.strip().upper() for s in self.watchlist_raw.split(",") if s.strip()]
+
+    @property
+    def alpaca_base_url(self) -> str:
+        return "https://paper-api.alpaca.markets" if self.paper_trading else "https://api.alpaca.markets"
+
+    @property
+    def tradier_base_url(self) -> str:
+        return "https://sandbox.tradier.com/v1" if self.paper_trading else "https://api.tradier.com/v1"
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
+from __future__ import annotations
+
+from typing import Any
+
+from .ai import AIDecisionEngine
+from .brokers import AlpacaService, TradierService
+from .config import Settings
+from .models import RunResult
+from .state import get_config_bool, record_run, record_trade, recent_trades
+
+
+class TradingBot:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.alpaca = AlpacaService(settings)
+        self.tradier = TradierService(settings)
+        self.ai = AIDecisionEngine(settings)
+
+    def run_once(self, force_execute: bool = False) -> RunResult:
+        candidates = self.alpaca.get_candidates()
+        filtered = [c for c in candidates if c.technical_score >= self.settings.min_technical_score]
+        ideas = self.ai.evaluate(filtered[:8]) if filtered else []
+
+        executed: list[dict[str, Any]] = []
+        enabled = get_config_bool("enabled", False)
+        should_execute = self.settings.auto_trading and (enabled or force_execute)
+
+        today_trade_count = self._trade_count_today()
+        open_like = len([t for t in recent_trades(20) if t["status"] in {"submitted", "new", "accepted", "filled"}])
+
+        for idea in ideas:
+            if idea.action != "buy":
+                continue
+            if idea.confidence < self.settings.min_ai_confidence:
+                continue
+            if today_trade_count >= self.settings.max_trades_per_day:
+                break
+            if open_like >= self.settings.max_open_positions:
+                break
+            if not should_execute:
+                continue
+
+            if idea.asset_class == "equity" and self.settings.enable_equities:
+                order = self.alpaca.submit_equity_market_buy(idea.symbol, self.settings.per_trade_budget)
+                executed.append(order)
+                record_trade(
+                    broker="alpaca",
+                    symbol=idea.symbol,
+                    asset_class="equity",
+                    side="buy",
+                    qty=float(order["qty"]),
+                    price=float(order["price_estimate"]),
+                    status=str(order["status"]),
+                    external_id=str(order.get("id") or ""),
+                    notes=idea.reason,
+                )
+                today_trade_count += 1
+                open_like += 1
+
+            elif idea.asset_class == "option" and self.settings.enable_options:
+                contract = self.tradier.choose_option_contract(idea.symbol, idea.direction, self.settings.per_trade_budget)
+                if not contract:
+                    continue
+                side = "buy_to_open"
+                order = self.tradier.submit_option_order(contract.option_symbol, side=side, quantity=1)
+                order["price_estimate"] = contract.mid_price
+                order["underlying"] = idea.symbol
+                executed.append(order)
+                record_trade(
+                    broker="tradier",
+                    symbol=contract.option_symbol,
+                    asset_class="option",
+                    side=side,
+                    qty=1,
+                    price=float(contract.mid_price),
+                    status=str(order["status"]),
+                    external_id=str(order.get("id") or ""),
+                    notes=f"{idea.symbol}: {idea.reason}",
+                )
+                today_trade_count += 1
+                open_like += 1
+
+        summary = self._build_summary(filtered, ideas, executed, should_execute)
+        result = RunResult(
+            status="ok",
+            summary=summary,
+            ideas=ideas,
+            executed=executed,
+        )
+        record_run(result.status, result.summary, result.model_dump())
+        return result
+
+    def _trade_count_today(self) -> int:
+        return self.alpaca.orders_today_count() + self.tradier.orders_today_count()
+
+    @staticmethod
+    def _build_summary(filtered, ideas, executed, should_execute: bool) -> str:
+        if not filtered:
+            return "No candidate met the technical floor."
+        if not ideas:
+            return "Candidates were found, but the AI passed on all of them."
+        if should_execute and executed:
+            return f"Executed {len(executed)} order(s) from {len(ideas)} AI idea(s)."
+        if should_execute and not executed:
+            return "Bot was enabled, but nothing cleared execution limits."
+        return f"Generated {len(ideas)} AI idea(s); trading remained in review mode."
+from __future__ import annotations
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.templating import Jinja2Templates
+
+from .config import get_settings, Settings
+from .engine import TradingBot
+from .state import init_db, recent_runs, recent_trades, get_config_bool, set_config_bool
+
+app = FastAPI(title="AI Trading Bot")
+templates = Jinja2Templates(directory="app/templates")
+
+
+@app.on_event("startup")
+def startup() -> None:
+    init_db()
+
+
+def require_token(x_bot_token: str | None = Header(default=None), settings: Settings = Depends(get_settings)) -> None:
+    if x_bot_token != settings.bot_admin_token:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+@app.get("/", response_class=HTMLResponse)
+def home(request: Request, settings: Settings = Depends(get_settings)):
+    return templates.TemplateResponse(
+        request,
+        "index.html",
+        {
+            "enabled": get_config_bool("enabled", False),
+            "paper_trading": settings.paper_trading,
+            "auto_trading": settings.auto_trading,
+            "watchlist": settings.watchlist,
+            "runs": recent_runs(8),
+            "trades": recent_trades(12),
+        },
+    )
+
+
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+
+@app.post("/toggle")
+def toggle(_: None = Depends(require_token)):
+    new_state = not get_config_bool("enabled", False)
+    set_config_bool("enabled", new_state)
+    return {"enabled": new_state}
+
+
+@app.post("/run-now")
+def run_now(_: None = Depends(require_token), settings: Settings = Depends(get_settings)):
+    bot = TradingBot(settings)
+    result = bot.run_once(force_execute=False)
+    return JSONResponse(result.model_dump())
+
+
+@app.get("/api/status")
+def api_status(settings: Settings = Depends(get_settings)):
+    return {
+        "enabled": get_config_bool("enabled", False),
+        "paper_trading": settings.paper_trading,
+        "auto_trading": settings.auto_trading,
+        "runs": recent_runs(5),
+        "trades": recent_trades(10),
+    }
+
